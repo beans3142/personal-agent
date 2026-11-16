@@ -24,6 +24,7 @@ def arguments(dist):
         # Remote PC control: screenshots (Pillow), UI Automation (comtypes), Windows Search (pywin32).
         '--hidden-import', 'PIL.ImageGrab', '--collect-submodules', 'comtypes', '--hidden-import', 'win32com.client',
         '--hidden-import', 'pythoncom', '--hidden-import', 'pywintypes',
+        '--hidden-import', 'pypdf',
         '--collect-submodules', 'mcp.server', '--collect-submodules', 'mcp.shared', '--collect-submodules', 'mcp.client', '--hidden-import', 'desktop.mcp_server', '--hidden-import', 'desktop.cli',
     ] + [arg for name in EXCLUDE for arg in ('--exclude-module', name)]
 

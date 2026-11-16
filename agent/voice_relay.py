@@ -16,6 +16,7 @@ from .pc_control import parse_pc_command, parse_phone_command
 from .pc_wake import pc_power_command
 from .power import power_command
 from .speech import spoken
+from .request_tasks import TaskCancelled
 
 log = logging.getLogger(__name__)
 WAIT_STEPS, WAIT_SECONDS = 280, 1  # Up to ~280 s: boot (1-3 min) plus the answer.
@@ -68,6 +69,15 @@ async def handle_voice_job(bot, job, sleep=asyncio.sleep):
     recorder = Recorder(dm)
     message = SimpleNamespace(id=zlib.crc32(job['id'].encode()), channel=recorder, guild=None)
     try:
+        if hasattr(registry, 'voice_task_control'):
+            control = await asyncio.to_thread(registry.voice_task_control, job.get('source'), text, job['id'])
+            if control is not None:
+                await recorder.send(control)
+                await asyncio.to_thread(registry.voice_finish, job['id'], 'succeeded', {'reply': control, 'text': control})
+                return
+        if hasattr(registry, 'voice_cancel_requested') and await asyncio.to_thread(registry.voice_cancel_requested, job['id']):
+            await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': '실행 전에 요청을 취소했어요.'})
+            return
         if await _run_rule(bot, recorder, message, text):
             reply = spoken(recorder.texts[-1]) if recorder.texts else '처리했어요.'
             result = {'reply': reply, 'text': '\n'.join(recorder.texts)[:1500]} if recorder.texts else {'reply': reply}
@@ -79,10 +89,18 @@ async def handle_voice_job(bot, job, sleep=asyncio.sleep):
             extra = {'say': '서버를 켜고 있어요. 1~3분 걸려요.'}
             await asyncio.to_thread(registry.voice_progress, job['id'], extra)
         topic = payload.get('thread') and await asyncio.to_thread(registry.thread_topic, payload['thread'])
+        if hasattr(registry, 'voice_cancel_requested') and await asyncio.to_thread(registry.voice_cancel_requested, job['id']):
+            await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': '서버 준비 중 요청을 취소했어요.'})
+            return
         forward = (text, 'voice-' + job['id'], via) + ((topic,) if topic else ())  # A follow-up continues the agent's conversation.
         forwarded = await asyncio.to_thread(registry.forward_to_agent, *forward)
         shown = None
         for _ in range(WAIT_STEPS):
+            if hasattr(registry, 'voice_cancel_requested') and await asyncio.to_thread(registry.voice_cancel_requested, job['id']):
+                state = await asyncio.to_thread(registry.job_result, forwarded['id'])
+                if state['status'] == 'queued' or state['status'] not in ('queued', 'dispatched'):
+                    await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': '요청을 취소했어요. 이미 실행된 동작은 되돌리지 않아요.'})
+                    return
             state = await asyncio.to_thread(registry.job_result, forwarded['id'])
             if state['status'] == 'succeeded':
                 await asyncio.to_thread(registry.voice_finish, job['id'], 'succeeded', state.get('result') or {'reply': '처리했어요.'})
@@ -96,6 +114,8 @@ async def handle_voice_job(bot, job, sleep=asyncio.sleep):
                 await asyncio.to_thread(registry.voice_progress, job['id'], {**extra, **progress})
             await sleep(WAIT_SECONDS)
         await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': '본체 서버에서 답을 받지 못했어요. Discord에서 다시 요청해 주세요.'})
+    except TaskCancelled as error:
+        await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': str(error)})
     except Exception:
         log.exception('voice request failed')
         await asyncio.to_thread(registry.voice_finish, job['id'], 'failed', {'reply': '요청을 처리하지 못했어요.'})

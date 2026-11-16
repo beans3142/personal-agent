@@ -99,7 +99,7 @@ def test_same_owner_request_cannot_send_twice_after_success(tmp_path):
     calls = []
     watch.send_text = lambda *a, **kw: calls.append(1)
     watch.send_once('person', 'hello', request_id='owner-one')
-    with pytest.raises(ValueError, match='already sent'):
+    with pytest.raises(ValueError, match='already attempted'):
         watch.send_once('person', 'hello', request_id='owner-one')
     watch.send_once('person', 'hello', request_id='owner-two')
     assert calls == [1, 1]

@@ -66,15 +66,16 @@ class Desktop:
         except OSError:
             pass
         # Voice lives in the headless agent so it keeps listening after this window closes.
-        from desktop import agent
+        from desktop import agent, voice_feedback
+        threading.Thread(target=voice_feedback.receive, args=(config_path, self.events.put), daemon=True).start()
         if not agent.running():
             try:
                 core.start_agent()
             except OSError:
-                core.Listener(lambda text: controller.request(text, 'voice'),
+                core.Listener(controller.voice_request,
                               lambda text: self.events.put({'kind': 'status', 'text': text}),
-                              lambda: self.api._settings['listen'],
-                              on_event=self.events.put).start()
+                              lambda: self.api._settings['listen'] and not controller.speaking.is_set(),
+                              on_event=self.events.put, forward=False).start()
                 return
         self.events.put({'kind': 'status', 'text': '백그라운드에서 "대비스"를 듣고 있어요'})
 
@@ -170,4 +171,7 @@ def main():
 
 
 if __name__ == '__main__':
+    import multiprocessing
+    # PyInstaller helpers must exit before CLI parsing, app locks, or UI startup.
+    multiprocessing.freeze_support()
     main()

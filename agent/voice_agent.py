@@ -52,7 +52,14 @@ async def report_loop(outbox, report):
     while True:
         await asyncio.sleep(REPORT_SECONDS)
         try:
-            answers = await asyncio.to_thread(report, await asyncio.to_thread(current_state, outbox))
+            update = await asyncio.to_thread(report, await asyncio.to_thread(current_state, outbox))
+            if isinstance(update, dict):
+                if update.get('cancel_requested'):
+                    Path(outbox).mkdir(parents=True, exist_ok=True)
+                    (Path(outbox) / 'cancel.requested').touch()
+                answers = update.get('answers', [])
+            else:
+                answers = update
             for item in answers or []:
                 try:
                     await asyncio.to_thread(answer, outbox, item.get('approval'), item.get('value'))
@@ -65,21 +72,33 @@ async def report_loop(outbox, report):
 async def voice_turn(gateway, text, report=None, via='voice', topic=None, share=None):
     from .artifacts import async_outbox_scope
     dm = await gateway.owner_dm()
+    from .request_tasks import manager, tracked_turn
+    control = manager(gateway).command(str(dm.id), text)
+    if control is not None:
+        await gateway.send_long(dm, control)
+        return receipt(control)
     if hasattr(gateway, 'last_activity'):
         from datetime import datetime, timezone
         gateway.last_activity = datetime.now(timezone.utc)
     root = Path(tempfile.gettempdir()) / 'daevis-voice' / uuid.uuid4().hex
+    root.mkdir(parents=True, exist_ok=True)
     mark = '⌨️ ' if via == 'typed' else '🎤 '
+    # Report even while waiting for the shared execution lock, so cancellation
+    # of a dispatched request cannot silently turn into later execution.
+    reporter = asyncio.create_task(report_loop(root, report)) if report else None
     async with gateway.turn_lock, async_outbox_scope(root) as outbox:
         approvals = asyncio.create_task(gateway.watch_approvals(dm, outbox))
-        reporter = asyncio.create_task(report_loop(outbox, report)) if report else None
         try:
+            if report:
+                update = await asyncio.to_thread(report, await asyncio.to_thread(current_state, outbox))
+                if isinstance(update, dict) and update.get('cancel_requested'):
+                    (outbox / 'cancel.requested').touch()
             # A new request starts a conversation topic; a follow-up from the app continues its thread's topic.
             prefix = '[[topic:%s]] ' % topic if topic else '[[topic:new]] '
-            reply = await asyncio.to_thread(gateway.turn, str(dm.id), prefix + text, gateway.approver(dm))
+            reply = await asyncio.to_thread(tracked_turn, gateway, str(dm.id), prefix + text, gateway.approver(dm), outbox)
         except Exception as error:
             log.warning('voice turn failed (%s)', type(error).__name__)
-            reply = str(error) if type(error).__name__ == 'HermesError' else '처리 중 오류가 났어요.'
+            reply = str(error) if type(error).__name__ in {'HermesError', 'TaskCancelled'} else '처리 중 오류가 났어요.'
         finally:
             approvals.cancel()
             if reporter:
@@ -140,7 +159,8 @@ async def poll_once(post, answer, node, wait=0):
     status, result = 'failed', {'reply': '지원하지 않는 요청이에요.'}
     if job.get('action') == 'voice_command' and job.get('expires', 0) > time.time():
         def report(state):
-            return post('/progress', {'node': node, 'id': job['id'], 'result': state}).get('answers', [])
+            update = post('/progress', {'node': node, 'id': job['id'], 'result': state})
+            return update if update.get('cancel_requested') else update.get('answers', [])
         try:
             payload = job['payload']
             result, status = await answer(payload['text'], payload.get('via', 'voice'), report, payload.get('topic')), 'succeeded'

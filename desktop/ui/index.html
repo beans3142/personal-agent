@@ -180,6 +180,15 @@ input[type=range] { flex: 1; accent-color: var(--cyan); }
 .switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: #6f93a8; transition: all .2s; }
 .toggle.on .switch { background: rgba(79, 216, 255, .35); } .toggle.on .switch::after { left: 21px; background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
 .note { margin-top: 12px; font-size: 12px; color: var(--muted); }
+.routine-form { display: grid; gap: 8px; min-width: 0; }
+.routine-form label { color: var(--cyan-soft); font-size: 12px; }
+.routine-form input, .routine-form textarea { width: 100%; min-width: 0; padding: 9px 10px; background: rgba(0, 0, 0, .3); border: 1px solid var(--line-strong); border-radius: 8px; }
+.routine-form textarea { min-height: 96px; resize: vertical; }
+.routine-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.routine-actions button { padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 8px; }
+.routine-actions button:disabled { opacity: .4; cursor: wait; }
+.routine-form .note { margin: 0; }
+#routineError { color: var(--red); overflow-wrap: anywhere; }
 .danger { margin-top: 22px; width: 100%; padding: 10px; border: 1px solid rgba(255, 93, 108, .45); color: var(--red); border-radius: 9px; }
 
 /* registration */
@@ -285,6 +294,22 @@ input[type=range] { flex: 1; accent-color: var(--cyan); }
     <button class="toggle" data-key="autostart" data-feature="autostart"><span>로그인할 때 자동 실행</span><span class="switch"></span></button>
     <button class="toggle" data-key="remote_control" title="Ctrl+Alt+F12로도 켜고 끌 수 있어요"><span>대비스가 이 PC 조작하기 (Ctrl+Alt+F12)</span><span class="switch"></span></button>
     <p class="note" id="settingsNote"></p>
+    <h3 id="routineHeading">내 루틴</h3>
+    <form class="routine-form" id="routineForm" aria-labelledby="routineHeading" novalidate>
+      <label for="routineName">루틴 이름</label>
+      <input id="routineName" placeholder="예: 수업 준비" autocomplete="off" aria-describedby="routineHelp routineError">
+      <label for="routineSteps">실행할 단계</label>
+      <textarea id="routineSteps" placeholder="수업 폴더를 열고, 강의 문서와 수업 사이트를 열어 줘" aria-describedby="routineHelp routineError"></textarea>
+      <p class="note" id="routineHelp">이름은 따옴표·줄바꿈 없이 50자까지, 요청 전체는 500자까지예요. 등록·수정할 때 단계를 적어 주세요. 결과는 현재 대화에서 확인해요.</p>
+      <div class="routine-actions">
+        <button type="button" data-routine="register">등록 요청</button>
+        <button type="button" data-routine="update">수정 요청</button>
+        <button type="button" data-routine="delete">삭제 요청</button>
+        <button type="button" data-routine="run">실행</button>
+        <button type="button" data-routine="list">목록 보기</button>
+      </div>
+      <p class="note" id="routineError" role="alert"></p>
+    </form>
     <button class="danger" id="quit" data-feature="window">앱 종료</button>
   </section>
 
@@ -602,12 +627,43 @@ function toast(text) { const el = document.createElement('div'); el.className = 
 
 /* ---------- input ---------- */
 function autosize() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(180, t.scrollHeight) + 'px'; $('send').disabled = !t.value.trim(); }
-async function send() {
-  const input = $('input'), text = input.value.trim(); if (!text) return;
-  input.value = ''; autosize();
+async function send(request) {
+  const input = $('input'), supplied = typeof request === 'string', text = (supplied ? request : input.value).trim(); if (!text) return;
+  if (!supplied) { input.value = ''; autosize(); }
   const r = await api().send(text, state.thread);
   if (!r.ok) toast(r.error); else if (r.queued) toast('앞 요청이 끝나면 이어서 처리해요');
+  return r;
 }
+const invalidRoutineName = name => /[\r\n\u2028\u2029'"“”‘’]/u.test(name) || !name.trim() || [...name.trim()].length > 50;
+let routineSending = false;
+$('routineForm').onsubmit = e => e.preventDefault();
+$('routineName').oninput = () => { delete $('routineName').dataset.invalidPaste; $('routineError').textContent = ''; };
+$('routineName').onpaste = e => {
+  if (/[\r\n\u2028\u2029'"“”‘’]/u.test(e.clipboardData.getData('text'))) {
+    e.preventDefault(); $('routineName').dataset.invalidPaste = '1';
+    $('routineError').textContent = '이름에는 따옴표나 줄바꿈을 넣을 수 없어요.';
+  }
+};
+$('routineForm').querySelectorAll('[data-routine]').forEach(button => button.onclick = async () => {
+  if (routineSending) return;
+  const action = button.dataset.routine, rawName = $('routineName').value, name = rawName.trim(), steps = $('routineSteps').value.trim();
+  const error = $('routineError'); error.textContent = '';
+  if (action !== 'list' && (invalidRoutineName(rawName) || $('routineName').dataset.invalidPaste)) {
+    error.textContent = '루틴 이름을 따옴표·줄바꿈 없이 1~50자로 적어 주세요.'; return;
+  }
+  if (['register', 'update'].includes(action) && !steps) { error.textContent = '등록·수정할 실행 단계를 적어 주세요.'; return; }
+  const verbs = {register: '등록', update: '수정', delete: '삭제'};
+  const request = action === 'list' ? '루틴 목록 보여줘' : action === 'run' ? `${name} 실행해줘`
+    : `${name} 루틴 ${verbs[action]}해줘${action === 'delete' ? '' : ': ' + steps}`;
+  if ([...request].length > 500) { error.textContent = '요청 전체가 500자를 넘어요. 실행 단계를 줄여 주세요.'; return; }
+  routineSending = true;
+  const buttons = $('routineForm').querySelectorAll('button'); buttons.forEach(b => b.disabled = true);
+  try {
+    const result = await send(request);
+    if (result && result.ok) $('drawer').classList.remove('open');
+  } catch (_) { error.textContent = '요청을 보내지 못했어요. 대화에서 처리 상태를 확인해 주세요.'; }
+  finally { routineSending = false; buttons.forEach(b => b.disabled = false); }
+});
 function newChat() { renderWelcome(); closeNav(); $('input').focus(); }
 const closeNav = () => $('app').classList.remove('nav-open');
 $('input').addEventListener('input', autosize);

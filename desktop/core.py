@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
+from desktop.relay import is_request_control
 
 FAILED = {'expired': '답을 받지 못했어요.', 'uncertain': '답을 받지 못했어요.', 'cancelled': '요청이 취소됐어요.',
           'timeout': '답을 받지 못했어요.', 'unknown': '요청을 찾지 못했어요.'}
@@ -33,6 +35,8 @@ class Controller:
     def __init__(self, relay, speaker, settings, emit):
         self.relay, self.speaker, self.settings, self._emit = relay, speaker, settings, emit
         self.busy = threading.Lock()
+        self.speaking = threading.Event()
+        self.speech_lock = threading.Lock()
 
     def emit(self, event):
         try:
@@ -41,11 +45,24 @@ class Controller:
             pass  # A broken display or console must not end the request.
 
     def say(self, text):
-        self.speaker.speak(text, self.settings['voice'], self.settings['rate'])
+        with self.speech_lock:
+            self.speaking.set()
+            try:
+                self.speaker.speak(text, self.settings['voice'], self.settings['rate'])
+            finally:
+                self.speaking.clear()
+
+    def voice_request(self, text):
+        if self.busy.locked() and not is_request_control(text):
+            self.emit({'kind': 'status', 'text': '앞 요청을 처리 중이에요. 진행 확인이나 취소를 요청할 수 있어요.'})
+            return None
+        worker = threading.Thread(target=self.request, args=(text, 'voice'), daemon=True)
+        worker.start()
+        return worker
 
     def request(self, text, via, thread=None):
         speak = via == 'voice' or self.settings['speak_typed']
-        with self.busy:
+        with nullcontext() if is_request_control(text) else self.busy:
             try:
                 job = self.relay.submit(text, via, thread=thread) if thread else self.relay.submit(text, via)
             except ValueError as error:
@@ -119,14 +136,50 @@ def prepare_cuda():
 
 class Listener(threading.Thread):
     """Wake word "대비스" + faster-whisper, reusing deploy/voice-pc.py unchanged."""
-    def __init__(self, on_command, on_state, enabled, model='medium', on_event=lambda event: None):
+    def __init__(self, on_command, on_state, enabled, model='medium', on_event=lambda event: None, forward=True):
         super().__init__(daemon=True)
         self.on_command, self.on_state, self.enabled, self.model_name = on_command, on_state, enabled, model
         self.on_event, self.frames_seen = on_event, 0
         self.failure, self.was_listening = None, False
+        self.forward = forward
+
+    def recognize_wake(self, voice, model, utterance):
+        # The unhinted pass remains the gate: ordinary speech must never wake us.
+        plain = voice.transcribe(model, utterance, prompt=None)
+        command = voice.after_wake(plain)
+        if command is None:
+            return None
+        self.on_event({'kind': 'listening', 'on': True})
+        self.on_event({'kind': 'heard', 'text': command[:500], 'final': False})
+        voice.beep()
+        if not command:
+            return ''
+        return voice.choose_command(plain, voice.transcribe(model, utterance))
+
+    def finish_command(self, voice, command):
+        try:
+            if self.enabled() and voice.usable(command):
+                self.on_event({'kind': 'heard', 'text': command[:500], 'final': True})
+                self.on_event({'kind': 'listening', 'on': False})
+                self.on_command(command[:500])
+            else:
+                self.on_event({'kind': 'listening', 'on': False})
+        finally:
+            self.on_event({'kind': 'mode', 'mode': 'idle'})
 
     def run(self):
+        publish = None
         try:
+            if self.forward:
+                from desktop import relay, voice_feedback
+                config = relay.find_config()
+                if config:
+                    publish = voice_feedback.Publisher(config)
+                    local_event = self.on_event
+                    def emit(event):
+                        publish(event)
+                        local_event(event)
+                    self.on_event = emit
             voice = load_script('voice-pc.py', 'daevis_voice_pc')
             folder = Path.home() / '.daevis' / 'voice'
             folder.mkdir(parents=True, exist_ok=True)
@@ -164,7 +217,7 @@ class Listener(threading.Thread):
                     if utterance is None:
                         continue
                     started = time.monotonic()
-                    command = voice.wake_command(model, utterance)
+                    command = self.recognize_wake(voice, model, utterance)
                     self.on_event({'kind': 'voice_diagnostic',
                                    'seconds': round(len(utterance) / voice.RATE, 2),
                                    'peak': round(float(np.max(np.abs(utterance))), 5),
@@ -172,8 +225,6 @@ class Listener(threading.Thread):
                                    'wake': command is not None})
                     if command is None:
                         continue
-                    voice.beep()
-                    self.on_event({'kind': 'mode', 'mode': 'wake'})
                     if not command:
                         deadline = time.time() + 6
                         while time.time() < deadline and command == '':
@@ -183,10 +234,7 @@ class Listener(threading.Thread):
                                 continue
                             if chunk is not None:
                                 command = voice.transcribe(model, chunk)
-                    if voice.usable(command):
-                        self.on_command(command[:500])
-                    else:
-                        self.on_event({'kind': 'mode', 'mode': 'idle'})
+                    self.finish_command(voice, command)
                     while not frames.empty():
                         frames.get_nowait()  # Drop what the speaker said while answering.
                     segmenter = voice.Segmenter()
@@ -196,6 +244,10 @@ class Listener(threading.Thread):
             self.trace = traceback.format_exc()[-1500:]
             self.on_state(f'음성 인식을 시작하지 못했어요 ({type(error).__name__})')
         finally:
+            self.on_event({'kind': 'listening', 'on': False})
+            self.on_event({'kind': 'mode', 'mode': 'idle'})
+            if publish is not None:
+                publish.close()
             lock = getattr(self, 'lock', None)
             if lock is not None:
                 try:

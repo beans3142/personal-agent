@@ -52,6 +52,18 @@ def test_run_sends_a_pc_task_and_waits_for_the_receipt(tmp_path):
     assert request['node'] == 'agent-main' and request['request_key'].startswith('pc-')
 
 
+def test_content_search_and_exact_target_result_context(tmp_path):
+    relay = FakeRelay([ok({'files': [{'path': 'C:\\docs\\slides.pptx', 'name': 'slides.pptx'}]})])
+    saved = []
+    available = {t.name: t for t in pc_tools.build_pc_tools(link(relay), outbox=lambda: tmp_path, files_root=tmp_path,
+                                                           remember=lambda source, target, rows: saved.append((source, target, rows)))}
+    output = available['pc_find_content'].run({'query': 'learning', 'roots': ['C:\\docs']})
+    assert json.loads(output)['files'][0]['name'] == 'slides.pptx'
+    assert relay.requests[0]['payload']['op'] == 'find_content'
+    assert saved[0][:2] == ('pc_find_content', 'pc-aaaaaaaaaaaaaaaa')
+    assert link(relay).target('pc-aaaaaaaaaaaaaaaa') == 'pc-aaaaaaaaaaaaaaaa'
+
+
 def test_long_results_are_fetched_from_the_attachment(tmp_path):
     relay = FakeRelay([ok({'ok': True, 'data_file': 'd' * 32, 'preview': '…'})])
     relay.files['d' * 32] = ('result.json', json.dumps({'ok': True, 'files': [1, 2, 3]}).encode())

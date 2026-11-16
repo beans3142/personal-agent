@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import time
 
 from .device_nodes import DeviceStore, handler_for
@@ -57,6 +58,15 @@ class PCRegistry(RemoteMixin,DeviceStore):
                 CREATE TABLE IF NOT EXISTS voice_history(job TEXT PRIMARY KEY,node TEXT,via TEXT,text TEXT,reply TEXT,status TEXT,created REAL,finished REAL);
                 CREATE INDEX IF NOT EXISTS voice_history_created ON voice_history(created);
                 CREATE TABLE IF NOT EXISTS approval_answers(job TEXT,approval TEXT,value TEXT,PRIMARY KEY(job,approval));
+                CREATE TABLE IF NOT EXISTS request_cancellations(job TEXT PRIMARY KEY);
+                CREATE TRIGGER IF NOT EXISTS reject_cancelled_voice_forward
+                BEFORE INSERT ON jobs
+                WHEN NEW.node='agent-main' AND NEW.action='voice_command'
+                     AND EXISTS(SELECT 1 FROM request_cancellations
+                                WHERE NEW.request_key='voice-'||job)
+                BEGIN
+                    SELECT RAISE(ABORT, 'voice request cancelled');
+                END;
             ''')
             if 'kind' not in {r['name'] for r in db.execute('PRAGMA table_info(pc_invites)')}:
                 db.execute("ALTER TABLE pc_invites ADD COLUMN kind TEXT DEFAULT 'pc'")
@@ -224,6 +234,7 @@ class PCRegistry(RemoteMixin,DeviceStore):
         old=[r['id'] for r in db.execute("SELECT id FROM jobs WHERE node IN ('voice','agent-main') AND action='voice_command' AND status NOT IN ('queued','dispatched') AND created<?",(now-86400,))]
         for job_id in old:
             db.execute('DELETE FROM jobs WHERE id=?',(job_id,));db.execute('DELETE FROM approval_answers WHERE job=?',(job_id,))
+            db.execute('DELETE FROM request_cancellations WHERE job=?',(job_id,))
         db.execute('DELETE FROM voice_history WHERE created<?',(now-30*86400,))
 
     def _pc_auth(self,node,token):
@@ -274,7 +285,31 @@ class PCRegistry(RemoteMixin,DeviceStore):
                 raise ValueError('job is not running')
             answers=[{'approval':r['approval'],'value':r['value']} for r in db.execute('SELECT approval,value FROM approval_answers WHERE job=? ORDER BY rowid',(job_id,))]
             db.execute('DELETE FROM approval_answers WHERE job=?',(job_id,))
-        return {'answers':answers}
+            cancelled = bool(db.execute("SELECT 1 FROM request_cancellations c JOIN jobs v ON c.job=v.id JOIN jobs a ON a.request_key='voice-'||v.id WHERE a.id=?", (job_id,)).fetchone())
+        return {'answers':answers, **({'cancel_requested': True} if cancelled else {})}
+
+    def voice_task_control(self, node, text, exclude=''):
+        """Trusted relay handler only; scope control to the authenticated job issuer."""
+        from .request_tasks import control_kind
+        kind = control_kind(text)
+        if kind is None:
+            return None
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT * FROM jobs WHERE node='voice' AND issuer=? AND id!=? AND status IN ('queued','dispatched') ORDER BY created DESC,rowid DESC LIMIT 1", (node, exclude)).fetchone()
+            if not row:
+                return '현재 실행 중인 요청이 없어요.'
+            if kind == 'cancel':
+                db.execute('INSERT OR IGNORE INTO request_cancellations(job) VALUES(?)', (row['id'],))
+                # If execution has not started, prevent later delivery as well.
+                db.execute("UPDATE jobs SET status='cancelled' WHERE node='agent-main' AND request_key=? AND status='queued'", ('voice-'+row['id'],))
+                return '취소 요청을 접수했어요. 이미 실행된 전송이나 PC 동작은 되돌리지 않아요.'
+            state = json.loads(row['result'] or '{}')
+            return '요청 실행 중 · ' + str(state.get('step') or '요청을 기다리는 중')[:300]
+
+    def voice_cancel_requested(self, job_id):
+        with self._db() as db:
+            return bool(db.execute('SELECT 1 FROM request_cancellations WHERE job=?', (job_id,)).fetchone())
 
     def approve(self,node,token,voice_id,approval,value):
         """Payment answer from the PC that made the request; the agent picks it up on its next progress report."""
@@ -301,7 +336,36 @@ class PCRegistry(RemoteMixin,DeviceStore):
     def forward_to_agent(self,text,request_key,via='voice',topic=None):
         payload={'text':text} if via=='voice' else {'text':text,'via':via}
         if topic:payload['topic']=topic
-        return self.enqueue('agent-main','voice_command',payload,request_key,300)
+        from .request_tasks import TaskCancelled
+        if isinstance(request_key, str) and request_key.startswith('voice-') and self.voice_cancel_requested(request_key[6:]):
+            raise TaskCancelled('요청을 취소했어요. 이미 실행된 동작은 되돌리지 않아요.')
+        try:
+            # The INSERT trigger checks inside enqueue's BEGIN IMMEDIATE, so a
+            # cancellation committed after the early check cannot race delivery.
+            return self.enqueue('agent-main','voice_command',payload,request_key,300)
+        except sqlite3.IntegrityError as error:
+            if str(error) != 'voice request cancelled':
+                raise
+            raise TaskCancelled('요청을 취소했어요. 이미 실행된 동작은 되돌리지 않아요.') from None
+
+    def cancel_pc_task(self, token, job_id):
+        """Cancel only undelivered main-agent PC work; never undo dispatched work."""
+        self._auth('agent-main', token)
+        if not isinstance(job_id, str) or not re.fullmatch(r'[0-9a-f]{32}', job_id):
+            raise ValueError('invalid job id')
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            agent = db.execute("SELECT digest FROM nodes WHERE name='agent-main'").fetchone()
+            if not agent or not agent['digest'] or not secrets.compare_digest(agent['digest'], hashlib.sha256(token.encode()).hexdigest()):
+                raise PermissionError('unauthorized main agent')
+            self._expire(db)
+            row = db.execute("SELECT status FROM jobs WHERE id=? AND action='pc_task' AND issuer='agent-main'", (job_id,)).fetchone()
+            if not row:
+                raise ValueError('not a main-agent PC task')
+            if row['status'] == 'queued':
+                db.execute("UPDATE jobs SET status='cancelled' WHERE id=? AND status='queued'", (job_id,))
+                return {'status': 'cancelled'}
+            return {'status': 'cancelled' if row['status'] == 'cancelled' else 'too_late'}
 
     def phone_inventory(self):
         states={n['name']:n for n in self.list_nodes()}
@@ -408,7 +472,7 @@ def pc_handler(registry,public_dir):
         def do_POST(self):
             if self.path in ('/history','/progress','/approve'):return self.desktop_post()
             if self.path=='/pc/upload':return self.upload()
-            if self.path in ('/agent/poll','/pc/poll','/pc/download','/pc/list','/pc/share') or self.path=='/request-status' and self._peek_wait():return self.remote_post()
+            if self.path in ('/agent/poll','/pc/poll','/pc/download','/pc/list','/pc/share','/pc/cancel-task') or self.path=='/request-status' and self._peek_wait():return self.remote_post()
             if self.path.startswith('/pair/'):return self.pair_post()
             if self.path!='/enroll':return super().do_POST()
             self.connection.settimeout(10)
@@ -480,6 +544,9 @@ def pc_handler(registry,public_dir):
                 elif self.path=='/pc/list' and set(body)=={'node'}:
                     if body['node']!='agent-main':raise PermissionError('main agent only')
                     reply={'pcs':registry.agent_pcs(token)}
+                elif self.path=='/pc/cancel-task' and set(body)=={'node','id'}:
+                    if body['node']!='agent-main':raise PermissionError('main agent only')
+                    reply=registry.cancel_pc_task(token,body['id'])
                 elif self.path=='/pc/share' and set(body)=={'node','id'}:
                     reply=registry.file_share(body['node'],token,body['id'])
                     reply['url']=BASE+'/share/'+reply['token']

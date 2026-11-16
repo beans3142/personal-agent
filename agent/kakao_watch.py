@@ -9,6 +9,7 @@ import time
 import hashlib
 import uuid
 import unicodedata
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
@@ -19,6 +20,19 @@ from .kakao_targets import KakaoTargets
 
 PREFIX = "com.kakao.talk:id/"
 DIRECT_PENDING_SECONDS = 120
+
+
+def message_evidence(messages):
+    return [{'incoming': m['incoming'], 'text': hashlib.sha256(m['text'].encode()).hexdigest()} for m in messages]
+
+
+def write_direct_journal(journal, data):
+    temp = journal.with_suffix('.tmp')
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as stream:
+        json.dump(data, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp.replace(journal)
 
 
 def expire_direct_pending(journal, now=None):
@@ -38,6 +52,8 @@ def expire_direct_pending(journal, now=None):
     if previous.get('request_hash'):
         completed = list(dict.fromkeys(completed + [previous['request_hash']]))[-256:]
     previous = {**previous, 'status': 'expired_uncertain', 'completed': completed}
+    if previous.get('payload_hash'):
+        previous['uncertain_payloads'] = list(dict.fromkeys(previous.get('uncertain_payloads', []) + [previous['payload_hash']]))
     temporary = journal.with_suffix('.tmp')
     temporary.write_text(json.dumps(previous))
     os.chmod(temporary, 0o600)
@@ -56,10 +72,125 @@ def same_name(name, query):
 
 
 class KakaoSendBlocked(ValueError):
-    """An earlier send never confirmed; the owner must check it before new sends."""
+    """An active send or exact uncertain payload prevents this attempt."""
+
+
+@contextmanager
+def _direct_lock_guard(lock, *, wait=False):
+    # Keep this file: unlinking a guard would let contenders lock different inodes.
+    with lock.with_suffix('.lock.guard').open('a+b') as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b'0')
+            stream.flush()
+        stream.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError:
+            raise KakaoSendBlocked('direct send lock recovery busy; no send attempted') from None
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == 'nt':
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _direct_owner_alive(pid):
+    """False only for a verified exited PID; access errors remain unknown."""
+    if os.name == 'nt':
+        # os.kill(pid, 0) can terminate a process on Windows. Query it instead.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER
+        try:
+            code = wintypes.DWORD()
+            return (code.value == 259) if kernel.GetExitCodeProcess(handle, ctypes.byref(code)) else None
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
+def _lock_metadata(raw):
+    try:
+        data = json.loads(raw)
+        if (type(data.get('pid')) is int and 0 < data['pid'] <= 0xFFFFFFFF
+                and type(data.get('created')) in (int, float) and 0 < data['created'] <= time.time()):
+            return data
+    except (ValueError, AttributeError):
+        pass
+    raise KakaoSendBlocked('direct send lock owner PID unverified; manual owner review required')
+
+
+def _acquire_direct_lock(lock):
+    with _direct_lock_guard(lock):
+        if lock.exists():
+            raw = lock.read_bytes()
+            identity = lock.stat()
+            owner = _lock_metadata(raw)
+            if _direct_owner_alive(owner['pid']) is not False:
+                raise KakaoSendBlocked('direct send lock owner active or unverifiable; no send attempted')
+            current = lock.stat()
+            if (lock.read_bytes() != raw or (current.st_ino, current.st_mtime_ns) != (identity.st_ino, identity.st_mtime_ns)):
+                raise KakaoSendBlocked('direct send lock changed during recovery; no send attempted')
+            lock.unlink()
+        owner = {'pid': os.getpid(), 'created': time.time(), 'token': uuid.uuid4().hex}
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+            json.dump(owner, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return owner
+
+
+def _release_direct_lock(lock, owner):
+    with _direct_lock_guard(lock, wait=True):
+        try:
+            if json.loads(lock.read_bytes()) == owner:
+                lock.unlink()
+        except (FileNotFoundError, ValueError):
+            pass  # Never remove a replacement, legacy or partially written lock.
 
 
 def unlock_direct_send(data_dir):
+    """Owner review may clear legacy/dead locks, never a live or unknown PID."""
+    lock = Path(data_dir) / 'kakao-direct-send.lock'
+    if not lock.parent.exists():
+        return None
+    with _direct_lock_guard(lock):
+        if lock.exists():
+            raw = lock.read_bytes()
+            try:
+                owner = _lock_metadata(raw)
+            except KakaoSendBlocked:
+                owner = None  # Explicit manual review is allowed for legacy files.
+            if owner and _direct_owner_alive(owner['pid']) is not False:
+                raise KakaoSendBlocked('direct send lock owner active or unverifiable; manual unlock refused')
+            if lock.read_bytes() != raw:
+                raise KakaoSendBlocked('direct send lock changed during owner review; unlock refused')
+        return _unlock_direct_send_locked(data_dir)
+
+
+def _unlock_direct_send_locked(data_dir):
     """Owner reviewed the unconfirmed send: keep its record, allow new sends.
 
     Returns when the stuck send started (file time), or None if nothing was locked.
@@ -390,19 +521,35 @@ class KakaoWatcher:
         journal = self.path.with_name('kakao-direct-send.json')
         journal.parent.mkdir(parents=True, exist_ok=True)
         lock_path = journal.with_suffix('.lock')
+        owner = _acquire_direct_lock(lock_path)
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            raise KakaoSendBlocked('previous direct send locked; outcome uncertain') from None
-        os.close(fd)
-        try:
+            digest = hashlib.sha256(json.dumps([request_id or uuid.uuid4().hex, recipient, *payload], ensure_ascii=False).encode()).hexdigest()
+            payload_hash = hashlib.sha256(json.dumps([recipient, *payload], ensure_ascii=False).encode()).hexdigest()
+            previous = json.loads(journal.read_text()) if journal.exists() else {}
+            if previous.get('status') == 'pending' and previous.get('evidence'):
+                proof = previous['evidence']
+                for _ in range(4):
+                    try:
+                        current = message_evidence(read_chat(self.control.device.dump_hierarchy(), proof['room'], proof['members']))
+                        added = appended_messages(proof['before'], current) if proof['before'] else current
+                        if any(not m['incoming'] and m['text'] == proof['text'] for m in added):
+                            previous.update(status='succeeded', completed=list(dict.fromkeys(previous.get('completed', []) + [previous['request_hash']])))
+                            write_direct_journal(journal, previous)
+                            if previous['request_hash'] == digest or previous.get('payload_hash') == payload_hash:
+                                return
+                            break
+                    except (ValueError, OSError, RuntimeError):
+                        pass
+                    time.sleep(.25)
             previous = expire_direct_pending(journal)
             if previous.get('status') == 'pending':
                 raise KakaoSendBlocked('previous direct send uncertain; owner review required')
-            digest = hashlib.sha256(json.dumps([request_id or uuid.uuid4().hex, recipient, *payload], ensure_ascii=False).encode()).hexdigest()
             completed = previous.get('completed', [])[-255:]
             if digest in completed:
-                raise ValueError('already sent in this owner request; no automatic repeat')
+                raise ValueError('already attempted in this owner request; outcome may be uncertain; no automatic repeat')
+            uncertain_payloads = previous.get('uncertain_payloads', [])
+            if payload_hash in uncertain_payloads:
+                raise KakaoSendBlocked('same recipient/message outcome uncertain; no automatic repeat')
             try:
                 if room_type == 'individual' and recipient in {'나', '나 자신', '나와의 채팅', 'self'}:
                     # Self is not indexed as a normal friend in global search.
@@ -421,17 +568,22 @@ class KakaoWatcher:
                         self.search_chat(state)
             except ValueError as error:
                 raise KakaoRecipientUnavailable('exact recipient unavailable; no message entered') from error
+            evidence = {}
+            started_at = time.time()
             def record(status):
-                temp = journal.with_suffix('.tmp')
-                with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as stream:
-                    json.dump({'status': status, 'started_at': time.time(), 'request_hash': digest, 'completed': completed + ([digest] if status == 'succeeded' else [])}, stream)
-                    stream.flush(); os.fsync(stream.fileno())
-                temp.replace(journal)
+                write_direct_journal(journal, {'status': status, 'started_at': started_at, 'request_hash': digest,
+                    'payload_hash': payload_hash, 'uncertain_payloads': uncertain_payloads, 'evidence': evidence,
+                    'completed': completed + ([digest] if status == 'succeeded' else [])})
+            def record_evidence(before, text):
+                evidence.update(room=state['room'], members=state['members'], before=message_evidence(before),
+                                text=hashlib.sha256(text.encode()).hexdigest())
+                record('pending')
+            state['_record_evidence'] = record_evidence
             record('pending')
             deliver(state)
             record('succeeded')
         finally:
-            lock_path.unlink(missing_ok=True)
+            _release_direct_lock(lock_path, owner)
 
     def prepare_mention(self, state, text, mention):
         if state['members'] is None or not isinstance(mention, str) or not 1 <= len(mention) <= 40:
@@ -492,6 +644,8 @@ class KakaoWatcher:
             raise ValueError("ambiguous Kakao send button")
         with self._lock:
             before = guard()
+            if state.get('_record_evidence'):
+                state['_record_evidence'](before, text)
             self.control.click(observed["snapshot"], buttons[0]["id"], buttons[0].get("text") or buttons[0].get("description", ""))
         for _ in range(20):
             # Native toolbar can disappear during the post-send redraw. This
@@ -499,9 +653,12 @@ class KakaoWatcher:
             time.sleep(.25)
             try:
                 messages = read_chat(self.control.device.dump_hierarchy(), state["room"], state["members"])
+            except (ValueError, OSError, RuntimeError):
+                continue
+            try:
+                appended = appended_messages(before, messages) if before else messages
             except ValueError:
                 continue
-            appended = appended_messages(before, messages) if before else messages
             if any(not m["incoming"] and m["text"] == text for m in appended):
                 return
         raise RuntimeError("send result is uncertain; do not retry automatically")
@@ -518,6 +675,8 @@ def build_kakao_send_tools(device, data_path, *, request_id=None, notify_candida
             return 'KAKAO_RECIPIENT_REQUIRED'
         except KakaoSendBlocked:
             return 'KAKAO_BLOCKED'
+        except RuntimeError:
+            return 'KAKAO_UNCERTAIN'
         return 'KAKAO_SENT'
     def send_image(args):
         from .artifacts import current_outbox
@@ -533,6 +692,8 @@ def build_kakao_send_tools(device, data_path, *, request_id=None, notify_candida
             return 'KAKAO_RECIPIENT_REQUIRED'
         except KakaoSendBlocked:
             return 'KAKAO_BLOCKED'
+        except RuntimeError:
+            return 'KAKAO_UNCERTAIN'
         return 'KAKAO_IMAGE_SENT'
     def find(args):
         result = watcher.find_candidates(args['query'])

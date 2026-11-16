@@ -220,6 +220,16 @@ def find(args, ctx):
     return {'files': files, 'matches': len(ordered), 'complete': complete, **result}
 
 
+def find_content(args, ctx):
+    """Bounded document content search in explicit roots or priority user folders."""
+    from desktop import content_search
+    roots = args.get('roots')
+    if roots is not None and (not isinstance(roots, list) or not roots or
+                              any(not isinstance(r, str) or not r.strip() for r in roots)):
+        raise ValueError('roots must be a nonempty list of folder paths')
+    return content_search.search(args, roots if roots is not None else priority_roots(), SKIP_DIRS)
+
+
 def send_file(args, ctx):
     path = Path(str(args.get('path', '')))
     if not path.is_file():
@@ -318,4 +328,4 @@ def shell(args, ctx):
 
 
 OPS = {'screenshot': screenshot, 'windows': windows, 'ui': ui, 'act': act, 'open': open_target, 'find': find,
-       'send_file': send_file, 'save_file': save_file, 'system': system, 'shell': shell}
+       'find_content': find_content, 'send_file': send_file, 'save_file': save_file, 'system': system, 'shell': shell}

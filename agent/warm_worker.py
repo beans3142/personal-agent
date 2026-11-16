@@ -13,7 +13,8 @@ def stop(process):
             if os.name == 'posix':
                 os.killpg(process.pid, signal.SIGKILL)
             else:
-                process.kill()
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except ProcessLookupError:
             pass
     try:
@@ -81,11 +82,14 @@ class PreparedExecutor:
             payload = json.loads(input)
             payload['_prepared_env'] = dict(env)
             self.hits += 1
-            stdout, _ = process.communicate(json.dumps(payload, ensure_ascii=False), timeout=timeout)
+            from .request_tasks import communicate
+            stdout, _ = communicate(process, json.dumps(payload, ensure_ascii=False), timeout, env.get('AGENT_OUTBOX'))
             return subprocess.CompletedProcess(argv, process.returncode, stdout, '')
         finally:
             if process:
                 stop(process)
+            from .request_tasks import cancel_remote_tasks
+            cancel_remote_tasks(env.get('AGENT_OUTBOX'), env)
             self.prepare()
 
     def close(self):

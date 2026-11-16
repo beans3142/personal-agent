@@ -29,6 +29,7 @@ from .hermes_runner import HermesError
 from .artifacts import current_outbox, async_outbox_scope
 from .tools import build_tools
 from .conversations import TopicChoiceRequired
+from .request_tasks import TaskCancelled
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("AGENT_DATA", ROOT / "data"))
@@ -43,13 +44,15 @@ ATTACHMENT_LIMIT = 10 * 1024 * 1024  # Discord upload cap for bots in an unboost
 KAKAO_STATUS = {"KAKAO_SENT": "메시지 전송을 완료했습니다.", "KAKAO_IMAGE_SENT": "카톡으로 사진을 보냈습니다.", "KAKAO_NOT_SENT": "메시지를 보내지 못했습니다.", "KAKAO_RECIPIENT_REQUIRED": "수신자를 확인해야 합니다.", "KAKAO_CHECKED": "카톡 상태를 확인했습니다.",
                 "KAKAO_BLOCKED": "이전 카톡 전송이 끝까지 확인되지 않아 새 전송을 막아 두었어요. 그 메시지가 실제로 갔는지 카톡에서 확인한 뒤 '카톡 잠금 해제'라고 보내 주세요."}
 KAKAO_NOT_RUN_REPLY = '카카오톡 도구가 실행되지 않아 메시지는 보내지 않았습니다.'
+KAKAO_STATUS['KAKAO_UNCERTAIN'] = '전송 결과를 확인하지 못했습니다. 자동으로 다시 보내지 않아요.'
+KAKAO_STATUS['KAKAO_UNCERTAIN'] = "폰 카톡 전송 결과를 끝까지 확인하지 못했어요. 실제로 갔는지 대화방에서 확인해 주세요. 자동으로 다시 보내지 않았어요."
+KAKAO_STATUS['KAKAO_BLOCKED'] = "같은 카톡의 이전 전송 결과가 아직 불확실해 중복 전송을 막았어요. 실제 대화방에서 확인한 뒤 '카톡 잠금 해제'라고 보내 주세요."
 
 
 def wants_screen(text: str) -> bool:
     """Attach the phone screenshot only when the owner asked to see it."""
     return bool(re.search(r"화면|스크린샷|캡처|캡쳐|사진|보여\s*줘", text or ""))
 
-KAKAO_STATUS['KAKAO_UNCERTAIN'] = '전송 결과를 확인하지 못했습니다. 자동으로 다시 보내지 않아요.'
 
 def kakao_status_reply(reply: str) -> str:
     return KAKAO_STATUS.get(reply.strip().splitlines()[0] if reply.strip() else "", "전송 결과를 확인하지 못했습니다.")
@@ -330,11 +333,20 @@ class Gateway(discord.Client):
                     return reply+"\n\n"+metrics.footer(time.monotonic()-started)+" · 방식 프로그램"
                 instructions = instructions_for(self.memory, public=chat.startswith("guild:"))
                 extra={'chat_scope':chat} if getattr(engine,'supports_chat_scope',False) else {}
+                if getattr(engine, 'supports_topic_scope', False):
+                    extra['topic_id'] = topic.get('id') if topic else None
                 outcome = engine.run(text, instructions, history, public=chat.startswith("guild:"),**extra)
                 tracked=[r for r in outcome.receipts if r.get('tool')=='mcp__daevis__owner_control' and r.get('action')=='pc_shutdown' and r.get('tracking') is True and r.get('accepted') and str(r.get('status_message_id','')).isdigit()]
                 if tracked:self._pc_managed_message=int(tracked[-1]['status_message_id'])
                 kakao_used = kakao_used or outcome.kakao_used
                 reply = kakao_status_reply(outcome.text) if kakao_used else outcome.text
+                file_results = current_outbox(DATA / 'outbox') / 'file-results.json'
+                if not kakao_used and file_results.exists():
+                    observed = json.loads(file_results.read_text(encoding='utf-8'))
+                    rows = observed.get('results', [])
+                    if rows:
+                        from pathlib import PureWindowsPath
+                        reply += '\n\n파일 선택 번호:\n' + '\n'.join(f"{i}. {PureWindowsPath(row['path']).name}" for i, row in enumerate(rows, 1))
                 if not kakao_used:
                     from .hermes_runner import control_status
                     reply=control_status(outcome.receipts) or reply
@@ -399,6 +411,11 @@ class Gateway(discord.Client):
         if not text:
             return
         from .pc_wake import pc_power_command
+        from .request_tasks import manager, control_kind
+        if control_kind(text) is not None:
+            control_scope = f'guild:{channel.id}' if message.guild is not None else str(channel.id)
+            await self.send_long(channel, manager(self).command(control_scope, text))
+            return
         from .pc_control import parse_pc_command, parse_phone_command
         if spoken and (power_command(text) or pc_power_command(text) or parse_pc_command(text) or parse_phone_command(text)):
             # The power bot owns these commands but never hears audio; hand it the transcript.
@@ -422,7 +439,11 @@ class Gateway(discord.Client):
             return
         self.last_activity = datetime.now(timezone.utc)
         if re.fullmatch(r'카톡\s*(?:전송\s*)?잠금\s*해제', text):
-            started = unlock_direct_send(DATA)
+            try:
+                started = unlock_direct_send(DATA)
+            except KakaoSendBlocked:
+                await channel.send('아직 전송 처리가 실행 중이거나 잠금 소유자를 확인하지 못했어요. 실행 중인 전송을 강제로 풀지는 않았어요.')
+                return
             if started is None:
                 await channel.send('잠긴 카톡 전송이 없어요.')
             else:
@@ -460,7 +481,8 @@ class Gateway(discord.Client):
                 if sessions and reference:
                     selected=sessions.from_reference(reference,chat)
                     if selected and not text.startswith('[[topic:'):text='[[topic:'+selected+']] '+text
-                reply = await asyncio.to_thread(self.turn, chat, text, self.approver(channel))
+                from .request_tasks import tracked_turn
+                reply = await asyncio.to_thread(tracked_turn, self, chat, text, self.approver(channel), outbox)
                 if reply.startswith((STEP_LIMIT_REPLY, REPEATED_ERROR_REPLY, KAKAO_NOT_RUN_REPLY, KAKAO_STATUS["KAKAO_NOT_SENT"], KAKAO_STATUS["KAKAO_RECIPIENT_REQUIRED"], "전송 결과를 확인하지 못했습니다.", "경로 조회를 완료하지 못했습니다.")):
                     status = "❌"
             except TopicChoiceRequired as error:
@@ -487,6 +509,9 @@ class Gateway(discord.Client):
                 log.warning("model failed: %s", error)
                 status = "❌"
                 reply = "모델 호출에 실패했어요. 잠시 뒤 다시 요청해 주세요."
+            except TaskCancelled as error:
+                status = "❌"
+                reply = str(error)
             except Exception:
                 log.exception("turn failed")
                 status = "❌"
