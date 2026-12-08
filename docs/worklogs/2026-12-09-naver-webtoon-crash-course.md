@@ -48,3 +48,4 @@
 ## 산출물
 
 - 공개 주소: `https://personal-agent-brief.vercel.app/study/courses/collections/naver-webtoon-crash/`
+- 기록 커밋: `5b5fde2`
